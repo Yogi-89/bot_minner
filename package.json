@@ -1,0 +1,27 @@
+{
+  "name": "gamety-mining-bot",
+  "version": "1.0.0",
+  "description": "Automated Gamety Mining Bot with Headless Browser",
+  "main": "main.js",
+  "scripts": {
+    "start": "node main.js",
+    "dev": "node main.js --dev",
+    "test": "node main.js --test"
+  },
+  "keywords": [
+    "gamety",
+    "mining",
+    "bot",
+    "automation",
+    "puppeteer"
+  ],
+  "author": "Developer",
+  "license": "ISC",
+  "dependencies": {
+    "node-cron": "^3.0.0",
+    "puppeteer": "^24.34.0"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
