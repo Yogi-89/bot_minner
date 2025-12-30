@@ -1,4 +1,4 @@
-// Auth Manager - Handle login ke Gamety (FIXED VERSION)
+// Auth Manager - Fixed navigation handling
 const config = require('./config');
 const selectors = require('./selectors');
 
@@ -8,9 +8,6 @@ class AuthManager {
     this.sessions = new Map();
   }
 
-  /**
-   * Login ke Gamety dengan retry & better error handling
-   */
   async login(accountId, username, password, retryCount = 0) {
     try {
       const page = this.browserManager.getPage(accountId);
@@ -20,20 +17,18 @@ class AuthManager {
 
       console.log(`[AUTH] 🔐 Login attempt ${retryCount + 1} for ${username}...`);
 
-      // Step 1: Navigate ke login page dengan wait yang lebih lama
+      // Navigate to login page
       console.log(`[AUTH] 📍 Navigating to ${config.game.url}...`);
       await page.goto(config.game.url, { 
-        waitUntil: 'domcontentloaded', // Changed from networkidle2
+        waitUntil: 'domcontentloaded',
         timeout: 60000 
       });
       
-      // Extra wait untuk ensure page fully loaded
       await new Promise(r => setTimeout(r, 3000));
 
-      // Step 2: Check apakah sudah logged in
+      // Check if already logged in
       console.log(`[AUTH] 🔍 Checking if already logged in...`);
       const isLoggedIn = await page.evaluate(() => {
-        // Cek apakah ada gold display (indikator sudah login)
         const goldDisplay = document.querySelector('div.col.bal_coin');
         return goldDisplay !== null;
       });
@@ -44,7 +39,7 @@ class AuthManager {
         return true;
       }
 
-      // Step 3: Wait untuk form login muncul
+      // Wait for login form
       console.log(`[AUTH] ⏳ Waiting for login form...`);
       const formExists = await page.waitForSelector(
         selectors.login.email,
@@ -58,7 +53,7 @@ class AuthManager {
       console.log(`[AUTH] ✅ Login form found`);
       await new Promise(r => setTimeout(r, 1000));
 
-      // Step 4: Fill email field dengan clear dulu
+      // Fill credentials
       console.log(`[AUTH] 📧 Filling email: ${username}`);
       await page.evaluate((selector) => {
         const input = document.querySelector(selector);
@@ -68,7 +63,6 @@ class AuthManager {
       await page.type(selectors.login.email, username, { delay: 100 });
       await new Promise(r => setTimeout(r, 500));
 
-      // Step 5: Fill password field
       console.log(`[AUTH] 🔑 Filling password...`);
       await page.evaluate((selector) => {
         const input = document.querySelector(selector);
@@ -78,111 +72,65 @@ class AuthManager {
       await page.type(selectors.login.password, password, { delay: 100 });
       await new Promise(r => setTimeout(r, 500));
 
-      // Step 6: Click login button dengan multiple strategies
+      // Click login button and wait for navigation
       console.log(`[AUTH] 🖱️ Clicking login button...`);
       
-      // Strategy 1: Try direct click
-      const clickSuccess = await page.evaluate((selector) => {
-        const btn = document.querySelector(selector);
-        if (btn) {
-          console.log('[PAGE] Found login button, clicking...');
-          btn.click();
-          return true;
-        }
-        console.log('[PAGE] Login button not found');
-        return false;
-      }, selectors.login.submitButton);
-
-      if (!clickSuccess) {
-        // Strategy 2: Try form submit
-        console.log(`[AUTH] 🔄 Fallback: Trying form submit...`);
-        await page.evaluate(() => {
-          const form = document.querySelector('form');
-          if (form) {
-            form.submit();
+      // CRITICAL FIX: Wait for navigation AFTER click
+      await Promise.all([
+        page.waitForNavigation({ 
+          waitUntil: 'domcontentloaded', 
+          timeout: 30000 
+        }).catch(() => {}), // Catch navigation timeout
+        page.evaluate((selector) => {
+          const btn = document.querySelector(selector);
+          if (btn) {
+            btn.click();
             return true;
           }
           return false;
-        });
-      }
-
-      // Step 7: Wait untuk navigation atau response
-      console.log(`[AUTH] ⏳ Waiting for login response...`);
-      
-      // Wait with multiple conditions
-      await Promise.race([
-        page.waitForNavigation({ timeout: 45000 }).catch(() => {}),
-        page.waitForSelector('div.col.bal_coin', { timeout: 45000 }).catch(() => {}),
-        new Promise(r => setTimeout(r, 10000))
+        }, selectors.login.submitButton)
       ]);
 
-      // CRITICAL FIX: Check for "Wait 90 seconds" modal and handle it
+      console.log(`[AUTH] ⏳ Waiting for page to settle...`);
+      await new Promise(r => setTimeout(r, 5000));
+
+      // Check for rate limit modal
       const hasWaitModal = await page.evaluate(() => {
         const modalText = document.body.innerText;
         return modalText.includes('Wait 90 seconds') || modalText.includes('Wait');
-      });
+      }).catch(() => false);
 
       if (hasWaitModal) {
         console.log(`[AUTH] ⚠️  Rate limit detected: "Wait 90 seconds!" modal found`);
         console.log(`[AUTH] 🕐 Waiting 95 seconds to bypass rate limit...`);
         
-        // Close modal if exists
+        // Close modal
         await page.evaluate(() => {
-          const closeBtn = document.querySelector('button:contains("Close")') || 
-                          document.querySelector('[class*="close"]') ||
-                          document.querySelector('button');
+          const closeBtn = document.querySelector('button') || 
+                          document.querySelector('[class*="close"]');
           if (closeBtn) closeBtn.click();
         }).catch(() => {});
         
-        // Wait 95 seconds (90 + 5 buffer)
         await new Promise(r => setTimeout(r, 95000));
         
-        // Retry login after wait
         console.log(`[AUTH] 🔄 Retrying login after rate limit...`);
         return this.login(accountId, username, password, retryCount);
       }
 
-      // Extra wait untuk ensure page stable
-      await new Promise(r => setTimeout(r, 3000));
-
-      // Step 8: Verify login success
+      // Verify login success
       console.log(`[AUTH] 🔍 Verifying login...`);
-      
-      // DEBUG: Take screenshot after login
-      const screenshotPath = `debug_${username.replace('@', '_at_')}_after_login.png`;
-      await page.screenshot({ path: screenshotPath }).catch(() => {});
-      console.log(`[AUTH] 📸 Screenshot saved: ${screenshotPath}`);
       
       const loginVerified = await page.evaluate(() => {
         const goldDisplay = document.querySelector('div.col.bal_coin');
-        const hasGold = goldDisplay !== null;
-        
-        // Check for error message
-        const errorMsg = document.querySelector('.alert-danger, .error, [class*="error"]');
-        if (errorMsg) {
-          console.log(`[PAGE] ⚠️  Error message found: ${errorMsg.textContent.trim()}`);
-        }
-        
-        if (hasGold) {
-          const goldValue = goldDisplay.textContent.trim();
-          console.log(`[PAGE] ✅ Gold display found: ${goldValue}`);
-          return true;
-        }
-        
-        console.log('[PAGE] ❌ Gold display not found');
-        
-        // Debug: log current page URL
-        console.log(`[PAGE] Current URL: ${window.location.href}`);
-        
-        return false;
-      });
+        return goldDisplay !== null;
+      }).catch(() => false);
 
       if (loginVerified) {
         console.log(`[AUTH] ✅ Login successful for ${username}`);
         this.sessions.set(accountId, { username, authenticated: true });
         return true;
       } else {
-        throw new Error('Login verification failed - Gold display not found after submit');
+        throw new Error('Login verification failed - Gold display not found');
       }
 
     } catch (error) {
@@ -201,17 +149,11 @@ class AuthManager {
     }
   }
 
-  /**
-   * Check session validity
-   */
   async checkSession(accountId) {
     const session = this.sessions.get(accountId);
     return session && session.authenticated;
   }
 
-  /**
-   * Logout account
-   */
   async logout(accountId) {
     try {
       const page = this.browserManager.getPage(accountId);
@@ -228,9 +170,6 @@ class AuthManager {
     }
   }
 
-  /**
-   * Maintain session keep-alive
-   */
   async maintainSession(accountId, intervalMs = 600000) {
     const page = this.browserManager.getPage(accountId);
     if (!page) return;

@@ -1,4 +1,4 @@
-// Game API Client - POST Request Strategy (BENAR)
+// Game API Client - Fixed form submit detection
 const config = require('./config');
 const selectors = require('./selectors');
 
@@ -7,9 +7,6 @@ class GameClient {
     this.browserManager = browserManager;
   }
 
-  /**
-   * Claim ore - POST games_sbor=1
-   */
   async claimOre(accountId, mineId = 1) {
     try {
       const page = this.browserManager.getPage(accountId);
@@ -23,9 +20,8 @@ class GameClient {
       await new Promise(r => setTimeout(r, 2000));
 
       const currentGoldText = await this.browserManager.getText(page, selectors.mining.goldDisplay);
-      const currentGold = parseFloat(currentGoldText) || 0;
+      const currentGold = parseFloat(currentGoldText.replace(/\s+/g, '')) || 0;
 
-      // POST games_sbor via button click
       const clicked = await page.evaluate((targetMineId) => {
         const claimButtons = document.querySelectorAll('button[name="games_sbor"]');
         for (let btn of claimButtons) {
@@ -40,10 +36,14 @@ class GameClient {
       if (!clicked) return { success: false, ore: 0 };
 
       await new Promise(r => setTimeout(r, 2500));
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
+      
+      await page.goto('https://gamety.org/?pages=games', {
+        waitUntil: 'domcontentloaded',
+        timeout: 15000
+      }).catch(() => {});
 
       const newGoldText = await this.browserManager.getText(page, selectors.mining.goldDisplay);
-      const newGold = parseFloat(newGoldText) || 0;
+      const newGold = parseFloat(newGoldText.replace(/\s+/g, '')) || 0;
       const oreGained = newGold - currentGold;
 
       return { success: oreGained > 0, ore: oreGained, newGold };
@@ -53,146 +53,315 @@ class GameClient {
   }
 
   /**
-   * Buy ALL workers - Beli dari p1 sampai MAXED, baru lanjut p2, dst
+   * Buy workers - FIXED: Better button detection & click method
    */
   async buyAllAvailableWorkers(accountId) {
-    try {
-      const page = this.browserManager.getPage(accountId);
-      if (!page) throw new Error(`Page not found`);
+    const MAX_RETRIES = 3;
+    let retryCount = 0;
 
-      // Navigate ke games page
-      await page.goto('https://gamety.org/?pages=games', {
-        waitUntil: 'domcontentloaded',
-        timeout: 15000
-      });
-      await new Promise(r => setTimeout(r, 2000));
+    while (retryCount < MAX_RETRIES) {
+      try {
+        const page = this.browserManager.getPage(accountId);
+        if (!page) throw new Error(`Page not found`);
 
-      const workerNames = ['alpha', 'dragon', 'hawk', 'killer', 'pugilist', 'romeo',
-                          'shooter', 'warrior', 'casanova', 'chieftain', 'detector', 'beast'];
-      const workerPrices = [10, 20, 30, 40, 50, 75, 100, 150, 200, 250, 500, 1000];
+        // Navigate with retry
+        let navSuccess = false;
+        for (let i = 0; i < 2; i++) {
+          try {
+            await page.goto('https://gamety.org/?pages=games', {
+              waitUntil: 'domcontentloaded',
+              timeout: 20000
+            });
+            navSuccess = true;
+            break;
+          } catch (navError) {
+            console.log(`[BUY]    ⚠️  Navigation attempt ${i + 1}/2 failed`);
+            if (i === 1) throw navError;
+            await new Promise(r => setTimeout(r, 3000));
+          }
+        }
 
-      let totalBought = 0;
-      let currentBalance = 0;
+        if (!navSuccess) {
+          throw new Error('Navigation failed after retries');
+        }
 
-      // Get current gold
-      const goldText = await page.evaluate(() => {
-        const el = document.querySelector('div.col.bal_coin');
-        return el ? el.textContent.trim() : null;
-      });
-      currentBalance = parseFloat(goldText) || 0;
+        await new Promise(r => setTimeout(r, 3000));
 
-      console.log(`[BUY]    💰 Starting balance: ${currentBalance}`);
-      console.log(`[BUY]    🔄 Buying workers from cheapest to most expensive...`);
+        const workerNames = ['alpha', 'dragon', 'hawk', 'killer', 'pugilist', 'romeo',
+                            'shooter', 'warrior', 'casanova', 'chieftain', 'detector', 'beast'];
+        const workerPrices = [10, 20, 30, 40, 50, 75, 100, 150, 200, 250, 500, 1000];
 
-      // Loop p1 (alpha) sampai p12 (beast)
-      for (let i = 0; i < 12; i++) {
-        const workerName = workerNames[i];
-        const workerPrice = workerPrices[i];
-        const pValue = `p${i + 1}`;
+        let totalBought = 0;
 
-        console.log(`[BUY]    📦 Processing ${workerName.toUpperCase()} (${pValue} @ ${workerPrice} gold)...`);
+        // Get current gold
+        const goldText = await page.evaluate(() => {
+          const el = document.querySelector('div.col.bal_coin');
+          return el ? el.textContent.trim() : null;
+        }).catch(() => '0');
+        let currentBalance = parseFloat(goldText.replace(/\s+/g, '')) || 0;
 
-        // Buy sampai maxed atau balance habis
-        let buyCount = 0;
-        let isMaxed = false;
+        console.log(`[BUY]    💰 Starting balance: ${currentBalance}`);
 
-        while (!isMaxed && currentBalance >= workerPrice) {
-          // POST person_buy via button click
-          const result = await page.evaluate((price) => {
-            const buttons = document.querySelectorAll('button[name="person_buy"]');
-            for (const btn of buttons) {
-              const text = btn.textContent.trim().replace(/\s+/g, '');
-              const btnPrice = parseInt(text);
-              if (btnPrice === price) {
-                btn.click();
-                return { clicked: true };
+        // Get worker status - IMPROVED detection
+        const workerStatus = await page.evaluate(() => {
+          const cards = document.querySelectorAll('#g_person');
+          const status = [];
+          
+          cards.forEach((card, index) => {
+            const lvlText = card.querySelector('.lvl_text');
+            const count = lvlText ? parseInt(lvlText.textContent.trim()) : 0;
+            
+            // Check for buy button (name="person_buy")
+            const buyBtn = card.querySelector('button[name="person_buy"]');
+            // Check for maxed button (name="" or disabled)
+            const emptyBtn = card.querySelector('button[name=""]');
+            const checkIcon = card.querySelector('i.fa-check');
+            
+            const isMaxed = count >= 10 || emptyBtn !== null || checkIcon !== null;
+            const hasBuyButton = buyBtn !== null && !isMaxed;
+            
+            let price = 0;
+            if (buyBtn && !isMaxed) {
+              const btnText = buyBtn.textContent.trim().replace(/\s+/g, '');
+              const priceMatch = btnText.match(/\d+/g);
+              if (priceMatch && priceMatch.length > 0) {
+                // Get last number (the price, bukan dari icon)
+                price = parseInt(priceMatch[priceMatch.length - 1]);
               }
             }
-            return { clicked: false };
-          }, workerPrice);
-
-          if (!result.clicked) {
-            console.log(`[BUY]       🔒 Button not found - Worker is maxed or locked`);
-            isMaxed = true;
-            break;
-          }
-
-          // Wait for response
-          await new Promise(r => setTimeout(r, 2000));
-
-          // Check new balance
-          const newGoldText = await page.evaluate(() => {
-            const el = document.querySelector('div.col.bal_coin');
-            return el ? el.textContent.trim() : null;
+            
+            status.push({
+              index: index,
+              count: count,
+              isMaxed: isMaxed,
+              hasBuyButton: hasBuyButton,
+              price: price
+            });
           });
-          const newBalance = parseFloat(newGoldText) || 0;
-          const goldSpent = currentBalance - newBalance;
+          
+          return status;
+        }).catch(() => []);
 
-          if (goldSpent > 0 && goldSpent >= workerPrice - 5 && goldSpent <= workerPrice + 5) {
-            // SUCCESS - Beli berhasil
-            buyCount++;
-            totalBought++;
-            currentBalance = newBalance;
-            console.log(`[BUY]       ✅ Bought #${buyCount} (balance: ${currentBalance})`);
+        if (workerStatus.length === 0) {
+          console.log(`[BUY]    ❌ Failed to get worker status`);
+          return { totalBought: 0, finalBalance: currentBalance };
+        }
 
-            // Reload page untuk sync
-            await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
-            await new Promise(r => setTimeout(r, 1500));
+        console.log(`[BUY]    🔍 Worker status detected:`);
+        workerStatus.forEach((s, i) => {
+          const name = workerNames[i].toUpperCase();
+          const state = s.isMaxed ? 'MAXED' : s.hasBuyButton ? 'BUYABLE' : 'LOCKED';
+          console.log(`[BUY]       ${name}: ${s.count}/10 - ${state} (price: ${s.price})`);
+        });
 
-          } else if (goldSpent === 0) {
-            // MAXED - Gold tidak berkurang = worker sudah maxed
-            console.log(`[BUY]       🏆 Worker is MAXED (10/10)`);
-            isMaxed = true;
-            break;
+        // Process each worker
+        for (let i = 0; i < 12; i++) {
+          const workerName = workerNames[i];
+          const workerPrice = workerPrices[i];
+          const status = workerStatus[i];
 
+          if (!status) {
+            console.log(`[BUY]    ⚠️  ${workerName.toUpperCase()}: Status not found`);
+            continue;
+          }
+
+          if (status.isMaxed) {
+            console.log(`[BUY]    ⏭️  ${workerName.toUpperCase()}: Already maxed (${status.count}/10)\n`);
+            continue;
+          }
+
+          if (!status.hasBuyButton) {
+            console.log(`[BUY]    🔒 ${workerName.toUpperCase()}: Locked\n`);
+            continue;
+          }
+
+          if (currentBalance < workerPrice) {
+            console.log(`[BUY]    ⏸️  ${workerName.toUpperCase()}: Not enough gold (need ${workerPrice}, have ${currentBalance})\n`);
+            continue;
+          }
+
+          console.log(`[BUY]    📦 Processing ${workerName.toUpperCase()} (${workerPrice} gold)...`);
+
+          let buyCount = 0;
+          let isMaxed = false;
+          let consecutiveErrors = 0;
+          const MAX_ERRORS = 2;
+
+          while (!isMaxed && consecutiveErrors < MAX_ERRORS) {
+            if (currentBalance < workerPrice) {
+              console.log(`[BUY]       ⏸️  Insufficient balance (${currentBalance} < ${workerPrice})`);
+              break;
+            }
+
+            try {
+              // CRITICAL FIX: Better button detection and click
+              const clickResult = await page.evaluate((price) => {
+                const cards = document.querySelectorAll('#g_person');
+                
+                for (const card of cards) {
+                  const buyBtn = card.querySelector('button[name="person_buy"]');
+                  if (!buyBtn) continue;
+                  
+                  // Check if it's the right button by price
+                  const btnText = buyBtn.textContent.trim().replace(/\s+/g, '');
+                  const priceMatch = btnText.match(/\d+/g);
+                  
+                  if (priceMatch && priceMatch.length > 0) {
+                    const btnPrice = parseInt(priceMatch[priceMatch.length - 1]);
+                    
+                    if (btnPrice === price) {
+                      // Click the button directly
+                      buyBtn.click();
+                      return { clicked: true, method: 'button' };
+                    }
+                  }
+                }
+                
+                return { clicked: false, method: 'none' };
+              }, workerPrice);
+
+              if (!clickResult.clicked) {
+                console.log(`[BUY]       🔒 Button not found - Worker likely maxed`);
+                isMaxed = true;
+                break;
+              }
+
+              console.log(`[BUY]       🖱️  Clicked (${clickResult.method})`);
+
+              // Wait for POST + page update
+              await new Promise(r => setTimeout(r, 5000));
+
+              // Navigate fresh to see new balance
+              try {
+                await page.goto('https://gamety.org/?pages=games', {
+                  waitUntil: 'domcontentloaded',
+                  timeout: 15000
+                });
+              } catch (navErr) {
+                console.log(`[BUY]       ⚠️  Navigation retry...`);
+                await new Promise(r => setTimeout(r, 2000));
+                await page.goto('https://gamety.org/?pages=games', {
+                  waitUntil: 'domcontentloaded',
+                  timeout: 15000
+                });
+              }
+
+              await new Promise(r => setTimeout(r, 2000));
+
+              // Get new balance
+              let newBalance = currentBalance;
+              try {
+                const newGoldText = await page.evaluate(() => {
+                  const el = document.querySelector('div.col.bal_coin');
+                  return el ? el.textContent.trim() : null;
+                });
+                
+                if (newGoldText) {
+                  newBalance = parseFloat(newGoldText.replace(/\s+/g, '')) || currentBalance;
+                }
+              } catch (balError) {
+                console.log(`[BUY]       ⚠️  Balance read error: ${balError.message}`);
+                consecutiveErrors++;
+                continue;
+              }
+
+              const goldSpent = currentBalance - newBalance;
+
+              if (goldSpent > 0 && goldSpent >= workerPrice - 5 && goldSpent <= workerPrice + 5) {
+                buyCount++;
+                totalBought++;
+                currentBalance = newBalance;
+                consecutiveErrors = 0;
+                console.log(`[BUY]       ✅ Bought #${buyCount} (balance: ${currentBalance})`);
+
+              } else if (goldSpent === 0) {
+                // Check if worker actually maxed by re-checking card
+                const actuallyMaxed = await page.evaluate((price) => {
+                  const cards = document.querySelectorAll('#g_person');
+                  
+                  for (const card of cards) {
+                    const buyBtn = card.querySelector('button[name="person_buy"]');
+                    if (!buyBtn) continue;
+                    
+                    const btnText = buyBtn.textContent.trim().replace(/\s+/g, '');
+                    const priceMatch = btnText.match(/\d+/g);
+                    
+                    if (priceMatch && priceMatch.length > 0) {
+                      const btnPrice = parseInt(priceMatch[priceMatch.length - 1]);
+                      if (btnPrice === price) {
+                        // Button still exists, not maxed
+                        return false;
+                      }
+                    }
+                  }
+                  
+                  // Button not found = maxed
+                  return true;
+                }, workerPrice);
+
+                if (actuallyMaxed) {
+                  console.log(`[BUY]       🏆 Worker MAXED (10/10)`);
+                  isMaxed = true;
+                  break;
+                } else {
+                  console.log(`[BUY]       ⚠️  Click failed (gold not spent), retrying...`);
+                  consecutiveErrors++;
+                  await new Promise(r => setTimeout(r, 2000));
+                }
+              } else {
+                console.log(`[BUY]       ⚠️  Unexpected spend: ${goldSpent}`);
+                consecutiveErrors++;
+              }
+
+            } catch (buyError) {
+              consecutiveErrors++;
+              console.log(`[BUY]       ❌ Error (${consecutiveErrors}/${MAX_ERRORS}): ${buyError.message}`);
+              
+              if (consecutiveErrors >= MAX_ERRORS) {
+                console.log(`[BUY]       ❌ Too many errors, skipping worker`);
+                break;
+              }
+              
+              await new Promise(r => setTimeout(r, 3000));
+            }
+          }
+
+          if (buyCount > 0) {
+            console.log(`[BUY]    ✅ ${workerName.toUpperCase()}: Bought ${buyCount} workers\n`);
+          } else if (isMaxed) {
+            console.log(`[BUY]    ⏭️  ${workerName.toUpperCase()}: Already maxed\n`);
           } else {
-            // Unexpected
-            console.log(`[BUY]       ⚠️  Unexpected result (spent ${goldSpent})`);
-            break;
+            console.log(`[BUY]    ⏸️  ${workerName.toUpperCase()}: Skipped\n`);
           }
         }
 
-        if (buyCount > 0) {
-          console.log(`[BUY]    ✅ ${workerName.toUpperCase()}: Bought ${buyCount} worker(s)\n`);
-        } else if (isMaxed) {
-          console.log(`[BUY]    ⏭️  ${workerName.toUpperCase()}: Already maxed, skipping\n`);
-        } else {
-          console.log(`[BUY]    ⏸️  ${workerName.toUpperCase()}: Not enough gold (need ${workerPrice}, have ${currentBalance})\n`);
-        }
+        console.log(`[BUY]    ✅ Complete: ${totalBought} workers bought`);
+        console.log(`[BUY]    💰 Final balance: ${currentBalance}`);
 
-        // Jika balance tidak cukup untuk worker ini, tidak akan cukup untuk yang lebih mahal
-        if (currentBalance < workerPrice) {
-          console.log(`[BUY]    🛑 Balance too low for remaining workers. Stopping.`);
-          break;
+        return { totalBought, finalBalance: currentBalance };
+
+      } catch (error) {
+        retryCount++;
+        console.error(`[BUY] ❌ Attempt ${retryCount}/${MAX_RETRIES} failed: ${error.message}`);
+        
+        if (retryCount >= MAX_RETRIES) {
+          console.error(`[BUY] ❌ Max retries reached`);
+          return { totalBought: 0, finalBalance: 0 };
         }
+        
+        console.log(`[BUY] 🔄 Retrying in 5 seconds...`);
+        await new Promise(r => setTimeout(r, 5000));
       }
-
-      console.log(`[BUY]    ✅ Buy cycle complete: ${totalBought} workers bought`);
-      console.log(`[BUY]    💰 Final balance: ${currentBalance}`);
-
-      return { totalBought, finalBalance: currentBalance };
-
-    } catch (error) {
-      console.error(`[BUY] ❌ Error: ${error.message}`);
-      return { totalBought: 0, finalBalance: 0 };
     }
+
+    return { totalBought: 0, finalBalance: 0 };
   }
 
-  /**
-   * DEPRECATED - Tidak dipakai lagi
-   */
   async getAvailableWorkers(accountId) {
-    // Method ini tidak dipakai lagi
-    // Karena strategy baru: langsung POST loop p1-p12
     return [];
   }
 
-  /**
-   * DEPRECATED - Tidak dipakai lagi
-   */
   async buyMiner(accountId, minerType = 'alpha') {
-    // Method ini tidak dipakai lagi
-    // Gunakan buyAllAvailableWorkers() instead
     return { success: false };
   }
 
@@ -200,7 +369,7 @@ class GameClient {
     try {
       const page = this.browserManager.getPage(accountId);
       const goldText = await this.browserManager.getText(page, selectors.mining.goldDisplay);
-      const gold = parseFloat(goldText) || 0;
+      const gold = parseFloat(goldText.replace(/\s+/g, '')) || 0;
       const lockedMines = await page.$$(selectors.mines.lockIndicator);
       const unlockedCount = 5 - lockedMines.length;
       return { gold, minesUnlocked: unlockedCount };
@@ -213,7 +382,10 @@ class GameClient {
     try {
       const page = this.browserManager.getPage(accountId);
       if (!page) return false;
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+      await page.goto('https://gamety.org/?pages=games', {
+        waitUntil: 'domcontentloaded',
+        timeout: 15000
+      }).catch(() => {});
       return true;
     } catch (error) {
       return false;

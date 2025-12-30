@@ -1,4 +1,4 @@
-// Main Bot - Orchestration dengan Headless Browser (FIXED V3 - Persistent Sessions)
+// Main Bot - Orchestration dengan Headless Browser (FIXED V4 - Navigation Timeout Fix)
 const BrowserManager = require('./browser');
 const AuthManager = require('./auth');
 const GameClient = require('./game-client');
@@ -15,7 +15,7 @@ class GametyBot {
     this.sessions = new Map();
     this.isRunning = false;
     this.botMode = 1;
-    this.initialLoginDone = false; // Track initial login
+    this.initialLoginDone = false;
   }
 
   async initialize() {
@@ -40,7 +40,6 @@ class GametyBot {
       return false;
     }
 
-    // Create isolated context per account
     let accountIndex = 0;
     for (const account of accounts) {
       try {
@@ -49,7 +48,6 @@ class GametyBot {
         
         console.log(`[BOT] [${accountIndex}/${accounts.length}] Creating isolated session for: ${account.username}`);
         
-        // Create page with unique context (isolated cookies/session)
         await this.browserManager.createPage(accountId, true);
 
         const session = {
@@ -77,9 +75,6 @@ class GametyBot {
     return true;
   }
 
-  /**
-   * Initial login untuk semua accounts (ONE TIME ONLY)
-   */
   async initialLoginAll() {
     console.log('╔══════════════════════════════════════════════╗');
     console.log('║       🔐 INITIAL LOGIN PHASE                ║');
@@ -106,7 +101,6 @@ class GametyBot {
         console.log(`[LOGIN] ❌ [${accountIndex}/${this.sessions.size}] Login failed\n`);
       }
 
-      // Wait between logins to avoid rate limit
       if (accountIndex < this.sessions.size) {
         const delaySeconds = config.bot.delayBetweenLogins / 1000;
         console.log(`[LOGIN] ⏳ Waiting ${delaySeconds}s before next login...\n`);
@@ -121,110 +115,139 @@ class GametyBot {
   }
 
   /**
-   * Process claim for single account - WITH AUTO RE-LOGIN
+   * Process claim for single account - FIXED navigation timeout
    */
   async processClaimForAccount(accountId, session) {
-    try {
-      const page = this.browserManager.getPage(accountId);
-      const miningManager = session.miningManager;
-      
-      // Navigate & verify still logged in
-      await page.goto('https://gamety.org/?pages=games', { 
-        waitUntil: 'domcontentloaded',
-        timeout: 15000 
-      });
-      await new Promise(r => setTimeout(r, 2000));
-      
-      // Verify login status
-      const isLoggedIn = await page.evaluate(() => {
-        return document.querySelector('div.col.bal_coin') !== null;
-      });
-      
-      if (!isLoggedIn) {
-        console.log(`[CLAIM] ⚠️  Session expired, attempting re-login...`);
+    const MAX_RETRIES = 2;
+    let retryCount = 0;
+
+    while (retryCount < MAX_RETRIES) {
+      try {
+        const page = this.browserManager.getPage(accountId);
+        const miningManager = session.miningManager;
         
-        // AUTO RE-LOGIN
-        const loginSuccess = await this.authManager.login(
-          accountId,
-          session.account.username,
-          session.account.password
-        );
+        // Navigate with multiple retries
+        let navSuccess = false;
+        for (let i = 0; i < 3; i++) {
+          try {
+            await page.goto('https://gamety.org/?pages=games', { 
+              waitUntil: 'domcontentloaded',
+              timeout: 25000
+            });
+            navSuccess = true;
+            break;
+          } catch (navError) {
+            console.log(`[CLAIM]    ⚠️  Nav attempt ${i + 1}/3: ${navError.message.substring(0, 50)}`);
+            if (i < 2) {
+              await new Promise(r => setTimeout(r, 3000));
+            }
+          }
+        }
+
+        if (!navSuccess) {
+          throw new Error('Navigation failed after 3 attempts');
+        }
+
+        await new Promise(r => setTimeout(r, 2000));
         
-        if (!loginSuccess) {
-          console.log(`[CLAIM] ❌ Re-login failed, skipping this cycle\n`);
-          session.isLoggedIn = false;
+        const isLoggedIn = await page.evaluate(() => {
+          return document.querySelector('div.col.bal_coin') !== null;
+        }).catch(() => false);
+        
+        if (!isLoggedIn) {
+          console.log(`[CLAIM] ⚠️  Session expired, re-login...`);
+          
+          const loginSuccess = await this.authManager.login(
+            accountId,
+            session.account.username,
+            session.account.password
+          );
+          
+          if (!loginSuccess) {
+            console.log(`[CLAIM] ❌ Re-login failed\n`);
+            session.isLoggedIn = false;
+            return;
+          }
+          
+          console.log(`[CLAIM] ✅ Re-login successful`);
+          session.isLoggedIn = true;
+          
+          console.log(`[CLAIM] ⏳ Waiting 100s after re-login...`);
+          await new Promise(r => setTimeout(r, 100000));
+          
+          await page.goto('https://gamety.org/?pages=games', { 
+            waitUntil: 'domcontentloaded',
+            timeout: 25000
+          });
+          await new Promise(r => setTimeout(r, 2000));
+        }
+        
+        const goldText = await page.evaluate(() => {
+          const el = document.querySelector('div.col.bal_coin');
+          return el ? el.textContent.trim() : null;
+        }).catch(() => '0');
+        
+        const currentGold = parseFloat(goldText.replace(/\s+/g, '')) || 0;
+        miningManager.totalGold = currentGold;
+        console.log(`[CLAIM]    💰 Gold before claim: ${currentGold}`);
+
+        let totalClaimed = 0;
+        
+        for (let mineId = 1; mineId <= 5; mineId++) {
+          const mine = miningManager.mines[mineId - 1];
+
+          if (mine.isUnlocked) {
+            console.log(`[CLAIM]    ⛏️  Mine ${mineId}: Claiming...`);
+            const result = await this.gameClient.claimOre(accountId, mineId);
+
+            if (result.success && result.ore > 0) {
+              console.log(`[CLAIM]    ✅ Mine ${mineId}: +${result.ore} ore`);
+              totalClaimed += result.ore;
+              miningManager.totalGold = result.newGold;
+            } else {
+              console.log(`[CLAIM]    ℹ️  Mine ${mineId}: Empty`);
+            }
+
+            await this.delay(2000);
+          }
+        }
+        
+        if (totalClaimed > 0) {
+          console.log(`[CLAIM] ✅ Total: +${totalClaimed} ore → Balance: ${miningManager.totalGold}\n`);
+        } else {
+          console.log(`[CLAIM] ℹ️  No ore claimed\n`);
+        }
+
+        session.lastActivity = new Date();
+        return;
+
+      } catch (error) {
+        retryCount++;
+        console.error(`[CLAIM] ❌ Attempt ${retryCount}/${MAX_RETRIES}: ${error.message}`);
+        
+        if (retryCount >= MAX_RETRIES) {
+          console.error(`[CLAIM] ❌ Failed after retries\n`);
           return;
         }
         
-        console.log(`[CLAIM] ✅ Re-login successful`);
-        session.isLoggedIn = true;
-        
-        // Wait 100s after re-login to avoid rate limit
-        console.log(`[CLAIM] ⏳ Waiting 100s after re-login to avoid rate limit...`);
-        await new Promise(r => setTimeout(r, 100000));
-        
-        // Navigate ulang ke games page
-        await page.goto('https://gamety.org/?pages=games', { 
-          waitUntil: 'domcontentloaded',
-          timeout: 15000 
-        });
-        await new Promise(r => setTimeout(r, 2000));
+        console.log(`[CLAIM] 🔄 Retry in 5s...`);
+        await new Promise(r => setTimeout(r, 5000));
       }
-      
-      // Get current gold
-      const goldText = await page.evaluate(() => {
-        const el = document.querySelector('div.col.bal_coin');
-        return el ? el.textContent.trim() : null;
-      });
-      
-      const currentGold = parseFloat(goldText) || 0;
-      miningManager.totalGold = currentGold;
-      console.log(`[CLAIM]    💰 Gold: ${currentGold}`);
-
-      // Claim from unlocked mines
-      let totalClaimed = 0;
-      
-      for (let mineId = 1; mineId <= 5; mineId++) {
-        const mine = miningManager.mines[mineId - 1];
-
-        if (mine.isUnlocked) {
-          console.log(`[CLAIM]    ⛏️  Mine ${mineId}: Claiming...`);
-          const result = await this.gameClient.claimOre(accountId, mineId);
-
-          if (result.success && result.ore > 0) {
-            console.log(`[CLAIM]    ✅ Mine ${mineId}: +${result.ore} ore`);
-            totalClaimed += result.ore;
-            miningManager.totalGold = result.newGold;
-          } else {
-            console.log(`[CLAIM]    ℹ️  Mine ${mineId}: Empty`);
-          }
-
-          await this.delay(2000);
-        }
-      }
-      
-      if (totalClaimed > 0) {
-        console.log(`[CLAIM] ✅ Total: +${totalClaimed} ore → Balance: ${miningManager.totalGold}\n`);
-      } else {
-        console.log(`[CLAIM] ℹ️  No ore claimed\n`);
-      }
-
-      session.lastActivity = new Date();
-    } catch (error) {
-      console.error(`[CLAIM] ❌ Error: ${error.message}`);
     }
   }
 
   /**
-   * Process buy workers for single account - NEW STRATEGY
+   * Process buy workers - FIXED
    */
   async processBuyForAccount(accountId, session) {
     try {
       const miningManager = session.miningManager;
       const page = this.browserManager.getPage(accountId);
       
-      // Get current gold
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 });
+      await page.goto('https://gamety.org/?pages=games', {
+        waitUntil: 'domcontentloaded',
+        timeout: 15000
+      });
       await new Promise(r => setTimeout(r, 2000));
       
       const goldText = await page.evaluate(() => {
@@ -232,7 +255,7 @@ class GametyBot {
         return el ? el.textContent.trim() : null;
       });
       
-      const currentGold = parseFloat(goldText) || 0;
+      const currentGold = parseFloat(goldText.replace(/\s+/g, '')) || 0;
       miningManager.totalGold = currentGold;
       
       console.log(`[BUY]    💰 Gold: ${currentGold}`);
@@ -242,7 +265,6 @@ class GametyBot {
         return;
       }
       
-      // NEW STRATEGY: Loop p1-p12, POST request
       const result = await this.gameClient.buyAllAvailableWorkers(accountId);
       
       if (result.totalBought > 0) {
@@ -259,14 +281,11 @@ class GametyBot {
   }
 
   /**
-   * Sync workers count from game
+   * Sync workers - FIXED no reload
    */
   async syncWorkersFromGame(accountId) {
     try {
       const page = this.browserManager.getPage(accountId);
-      
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 10000 });
-      await new Promise(r => setTimeout(r, 1500));
       
       const workersPerMine = await page.evaluate(() => {
         const mines = {};
@@ -285,11 +304,11 @@ class GametyBot {
         }
         
         return mines;
-      });
+      }).catch(() => ({ 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }));
       
       return workersPerMine;
     } catch (e) {
-      console.log(`[SYNC] ❌ Cannot sync workers: ${e.message}`);
+      console.log(`[SYNC] ⚠️  ${e.message.substring(0, 40)}`);
       return { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
     }
   }
@@ -341,7 +360,6 @@ class GametyBot {
 
     this.isRunning = true;
 
-    // Choose mode
     const mode = await this.showMenu();
     this.botMode = mode;
 
@@ -358,10 +376,8 @@ class GametyBot {
       process.exit(0);
     }
 
-    // ONE-TIME INITIAL LOGIN
     await this.initialLoginAll();
 
-    // Main loop - NO MORE LOGIN/LOGOUT
     while (this.isRunning) {
       try {
         console.log('\n' + '═'.repeat(70));
@@ -372,7 +388,6 @@ class GametyBot {
         for (const [accountId, session] of this.sessions) {
           accountIndex++;
           
-          // Skip if not logged in initially
           if (!session.isLoggedIn) {
             console.log(`[CYCLE] ⏭️  Skipping ${session.account.username} (not logged in)\n`);
             continue;
@@ -381,32 +396,26 @@ class GametyBot {
           console.log(`${'▓'.repeat(accountIndex)}${'░'.repeat(this.sessions.size - accountIndex)} ACCOUNT ${accountIndex}/${this.sessions.size}`);
           console.log(`👤 ${session.account.username}\n`);
 
-          // Step 1: Claim
           console.log(`[CYCLE] 💰 Claim process:`);
           await this.processClaimForAccount(accountId, session);
 
-          // Step 2: Buy workers (only in mode 1)
           if (this.botMode === 1) {
             console.log(`[CYCLE] 🛒 Buy process:`);
             await this.processBuyForAccount(accountId, session);
           }
 
-          // Step 3: Print status
           await this.printAccountStatus(accountId, session);
 
-          // Wait before next account
           if (accountIndex < this.sessions.size) {
             console.log(`[CYCLE] ⏳ Waiting before next account...\n`);
-            await this.delay(30000); // 30 seconds between accounts
+            await this.delay(30000);
           }
         }
 
-        // Print overall status
         console.log('\n' + '═'.repeat(70));
         console.log('✅ CYCLE COMPLETED');
         console.log('═'.repeat(70));
 
-        // Wait for next cycle
         const intervalMinutes = config.bot.autoClaimInterval / 1000 / 60;
         console.log(`\n[BOT] 😴 Sleeping ${intervalMinutes} minutes until next cycle...\n`);
         await this.delay(config.bot.autoClaimInterval);
@@ -419,37 +428,71 @@ class GametyBot {
   }
 
   /**
-   * Print single account status
+   * Print account status - FIXED goto instead of reload
    */
   async printAccountStatus(accountId, session) {
-    try {
-      const miningManager = session.miningManager;
-      const page = this.browserManager.getPage(accountId);
-      
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 8000 });
-      await new Promise(r => setTimeout(r, 1500));
-      
-      const goldText = await page.evaluate(() => {
-        const el = document.querySelector('div.col.bal_coin');
-        return el ? el.textContent.trim() : null;
-      });
-      
-      if (goldText) {
-        miningManager.totalGold = parseFloat(goldText) || 0;
-      }
-      
-      const workersPerMine = await this.syncWorkersFromGame(accountId);
-      let totalWorkers = 0;
-      for (let i = 1; i <= 5; i++) {
-        totalWorkers += workersPerMine[i] || 0;
-      }
+    const MAX_RETRIES = 2;
+    let retryCount = 0;
 
-      console.log(`📊 STATUS:`);
-      console.log(`   💰 Gold: ${miningManager.totalGold}`);
-      console.log(`   👷 Workers: ${totalWorkers}`);
-      console.log(`   ⏰ Last: ${session.lastActivity.toLocaleTimeString('id-ID')}\n`);
-    } catch (e) {
-      console.log(`[STATUS] ⚠️  Cannot print: ${e.message}\n`);
+    while (retryCount < MAX_RETRIES) {
+      try {
+        const miningManager = session.miningManager;
+        const page = this.browserManager.getPage(accountId);
+        
+        let navSuccess = false;
+        for (let i = 0; i < 2; i++) {
+          try {
+            await page.goto('https://gamety.org/?pages=games', { 
+              waitUntil: 'domcontentloaded', 
+              timeout: 15000
+            });
+            navSuccess = true;
+            break;
+          } catch (navError) {
+            if (i === 0) {
+              await new Promise(r => setTimeout(r, 2000));
+            }
+          }
+        }
+
+        if (!navSuccess) {
+          throw new Error('Navigation failed');
+        }
+
+        await new Promise(r => setTimeout(r, 1500));
+        
+        const goldText = await page.evaluate(() => {
+          const el = document.querySelector('div.col.bal_coin');
+          return el ? el.textContent.trim() : null;
+        }).catch(() => null);
+        
+        if (goldText) {
+          miningManager.totalGold = parseFloat(goldText.replace(/\s+/g, '')) || 0;
+        }
+        
+        const workersPerMine = await this.syncWorkersFromGame(accountId);
+        let totalWorkers = 0;
+        for (let i = 1; i <= 5; i++) {
+          totalWorkers += workersPerMine[i] || 0;
+        }
+
+        console.log(`📊 STATUS:`);
+        console.log(`   💰 Gold: ${miningManager.totalGold}`);
+        console.log(`   👷 Workers: ${totalWorkers}`);
+        console.log(`   ⏰ Last: ${session.lastActivity.toLocaleTimeString('id-ID')}\n`);
+        return;
+
+      } catch (e) {
+        retryCount++;
+        console.log(`[STATUS] ⚠️  Attempt ${retryCount}/${MAX_RETRIES}: ${e.message.substring(0, 50)}`);
+        
+        if (retryCount >= MAX_RETRIES) {
+          console.log(`[STATUS] ⚠️  Cannot print status\n`);
+          return;
+        }
+        
+        await new Promise(r => setTimeout(r, 3000));
+      }
     }
   }
 
